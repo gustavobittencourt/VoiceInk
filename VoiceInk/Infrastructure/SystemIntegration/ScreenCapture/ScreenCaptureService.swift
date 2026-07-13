@@ -4,6 +4,12 @@ import Foundation
 import ScreenCaptureKit
 import Vision
 
+// Private but canonical AX SPI used across the industry (Rectangle, Loop, etc.) to
+// resolve the CGWindowID behind an AXUIElement. Provides a stable identity to match
+// an AX-focused window against SCWindow.windowID, sidestepping frame/title ambiguity.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 @MainActor
 class ScreenCaptureService {
     private var isCapturing = false
@@ -12,6 +18,7 @@ class ScreenCaptureService {
         let processID: pid_t
         let title: String?
         let frame: CGRect?
+        let windowID: CGWindowID?
     }
 
     nonisolated private static let maximumCaptureDimension: CGFloat = 2800
@@ -68,7 +75,8 @@ class ScreenCaptureService {
 
         var focusedTitle: String?
         var focusedFrame: CGRect?
-        let processHint = FocusedWindowHint(processID: frontmostPID, title: nil, frame: nil)
+        var focusedWindowID: CGWindowID?
+        let processHint = FocusedWindowHint(processID: frontmostPID, title: nil, frame: nil, windowID: nil)
 
         if AXIsProcessTrusted() {
             let appElement = AXUIElementCreateApplication(frontmostPID)
@@ -83,13 +91,19 @@ class ScreenCaptureService {
                 {
                     focusedFrame = CGRect(origin: position, size: size)
                 }
+
+                var windowID: CGWindowID = 0
+                if _AXUIElementGetWindow(focusedWindow, &windowID) == .success, windowID != 0 {
+                    focusedWindowID = windowID
+                }
             }
         }
 
         return FocusedWindowHint(
             processID: frontmostPID,
             title: focusedTitle,
-            frame: focusedFrame
+            frame: focusedFrame,
+            windowID: focusedWindowID
         )
     }
 
@@ -171,6 +185,17 @@ class ScreenCaptureService {
 
         guard !appWindows.isEmpty else {
             return candidates.first
+        }
+
+        // Unique identity match: when the AX SPI resolved a CGWindowID, prefer the
+        // SCWindow with the exact same id. This is the only reliable disambiguator
+        // when an app (e.g. Warp) has many windows sharing an identical frame and
+        // title. Falls through to frame/title/first when the id is absent or the SPI
+        // returns something not present in SCShareableContent (private API can vary).
+        if let focusedWindowID = focusedWindowHint.windowID,
+            let identifiedWindow = appWindows.first(where: { $0.windowID == focusedWindowID })
+        {
+            return identifiedWindow
         }
 
         if let focusedFrame = focusedWindowHint.frame,
